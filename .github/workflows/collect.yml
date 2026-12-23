@@ -35,7 +35,13 @@ jobs:
         id: capture
         timeout-minutes: 240
         continue-on-error: true
-        run: python -m or_pipeline.collector --output "$BATCH_DIR"
+        shell: bash
+        run: |
+          set +e
+          python -m or_pipeline.collector --output "$BATCH_DIR"
+          code=$?
+          printf 'exit_code=%s\n' "$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
       - name: Package all retained originals, including partial or quality-failed runs
         id: package
         if: always() && steps.capture.outcome != 'skipped'
@@ -62,15 +68,18 @@ jobs:
           retention-days: 14
           compression-level: 0
           include-hidden-files: true
-      - name: Preserve failure signals after attempting to save originals
+      - name: Preserve failure signals; warn only for verified known upstream 404s
         if: always()
         env:
           CAPTURE_OUTCOME: ${{ steps.capture.outcome }}
+          CAPTURE_EXIT: ${{ steps.capture.outputs.exit_code }}
           PACKAGE_OUTCOME: ${{ steps.package.outcome }}
           PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          PACKAGE_MANIFEST: ${{ steps.package.outputs.manifest }}
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          if [[ "$CAPTURE_OUTCOME" != success || "$PACKAGE_OUTCOME" != success || "$PUBLISH_OUTCOME" != success ]]; then
-            printf 'Capture=%s; package=%s; publish=%s. Review retained raw data and quality.json.\n' "$CAPTURE_OUTCOME" "$PACKAGE_OUTCOME" "$PUBLISH_OUTCOME"
-            exit 1
-          fi
+          python -m or_pipeline.alert_policy \
+            --capture "$CAPTURE_OUTCOME" --capture-exit "$CAPTURE_EXIT" \
+            --package "$PACKAGE_OUTCOME" --publish "$PUBLISH_OUTCOME" \
+            --batch "$BATCH_DIR" --manifest "$PACKAGE_MANIFEST" --repository "$GITHUB_REPOSITORY"
