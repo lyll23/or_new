@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -301,6 +302,37 @@ def ingestion_database_identity(path):
     return database_identity(path)
 
 
+def recover_interrupted_database(root):
+    """Finish SQLite's own rollback after an ingest was killed mid-transaction.
+
+    A read-only connection cannot replay a leftover rollback journal, so every
+    later identity check failed until something opened the database read-write.
+    Only that open is done here, under the sync lock. The interrupted batch was
+    never committed and has no import receipt; it is ingested again afterwards.
+    """
+    from .ingest import APPLICATION_ID
+    root = Path(root).resolve()
+    database = root / '数据表增量' / 'observations.sqlite'
+    journal = database.with_name(database.name + '-journal')
+    if not database.is_file() or not journal.is_file() or journal.stat().st_size == 0:
+        return None
+    result = {'started_at_utc': utc_now(), 'database': str(database),
+              'journal_bytes': journal.stat().st_size, 'database_bytes_before': database.stat().st_size}
+    connection = sqlite3.connect(database.as_uri() + '?mode=rw', uri=True, timeout=60)
+    try:
+        # The first read obtains the lock and rolls back a hot journal.
+        if connection.execute('PRAGMA application_id').fetchone()[0] != APPLICATION_ID:
+            raise PackageError('Refusing to use a foreign observation database')
+        connection.execute('SELECT COUNT(*) FROM batches').fetchone()
+    finally:
+        connection.close()
+    if journal.exists() and journal.stat().st_size:
+        raise PackageError('Database journal is still in use; no rollback performed')
+    result.update(status='rolled_back', finished_at_utc=utc_now(), database_bytes_after=database.stat().st_size)
+    atomic_json(root / '同步记录' / '数据库恢复' / (uuid.uuid4().hex + '.json'), result)
+    return result
+
+
 def ingest_received(root, runner=subprocess.run, signature=None, audit_local=False, skip_run_ids=()):
     root = Path(root).resolve()
     records = root / '同步记录'
@@ -416,12 +448,20 @@ def sync(repository, root, client=None, do_ingest=True, audit_local=False):
         raise PackageError('Invalid public repository')
     root = Path(root).resolve(); records = root / '同步记录'; records.mkdir(parents=True, exist_ok=True)
     with sync_lock(records / 'sync.lock'):
-        imports = ingest_received(root, audit_local=audit_local) if do_ingest else []
+        imports, ingest_error = [], None
+        if do_ingest:
+            try:
+                recover_interrupted_database(root)
+                imports = ingest_received(root, audit_local=audit_local)
+            except Exception as exc:
+                # Keep archiving originals and leave a readable reason in the state file.
+                ingest_error = type(exc).__name__ + ': ' + str(exc) + (f' ({exc.__cause__})' if exc.__cause__ else '')
         state_file = records / '最近同步.json'
         previous = json.loads(state_file.read_text(encoding='utf-8')) if state_file.exists() else {}
         retry = previous.get('next_retry_at_utc')
         if retry and dt.datetime.fromisoformat(retry.replace('Z', '+00:00')) > dt.datetime.now(dt.timezone.utc):
-            return {'status': 'rate_limited_waiting', 'next_retry_at_utc': retry, 'ingestion_attempts': len(imports)}
+            waiting = {'status': 'rate_limited_waiting', 'next_retry_at_utc': retry, 'ingestion_attempts': len(imports)}
+            return {**waiting, 'ingest_error': ingest_error} if ingest_error else waiting
         client = client or PublicGitHub(records / 'HTTP缓存')
         result = {'status': 'running', 'started_at_utc': utc_now(), 'repository': repository, 'received_runs': [], 'already_received_runs': [], 'issues': [], 'releases_scanned': 0, 'ingestion_attempts': len(imports)}
         try:
@@ -476,7 +516,11 @@ def sync(repository, root, client=None, do_ingest=True, audit_local=False):
             result.update(status='rate_limited', next_retry_at_utc=exc.retry_at)
         except Exception as exc:
             result['status'] = 'failed'; result['issues'].append({'error': str(exc)})
-        if do_ingest:
+        if ingest_error:
+            result['issues'].append({'stage': 'ingest', 'error': ingest_error})
+            if result['status'] == 'complete':
+                result['status'] = 'partial'
+        elif do_ingest:
             imported = ingest_received(root, skip_run_ids={r['run_id'] for r in imports}); imports.extend(imported); result['ingestion_attempts'] += len(imported)
             if any(r['status'] != 'imported' for r in imports) and result['status'] == 'complete':
                 result['status'] = 'partial'

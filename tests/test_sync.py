@@ -4,8 +4,10 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -219,6 +221,65 @@ class SyncTests(unittest.TestCase):
         third = S.ingest_received(root, runner=run, signature='v1')[0]
         self.assertNotEqual(second['database_instance_id'], third['database_instance_id'])
         self.assertEqual(run.call_count, 3)
+
+    def interrupted_database(self, root):
+        """Kill a writer after SQLite has spilled uncommitted pages to disk."""
+        from or_pipeline import ingest
+        database = Path(root) / '数据表增量' / 'observations.sqlite'
+        ingest.initialize_database(database).close()
+        code = ("import os,sqlite3,sys\n"
+                "db=sqlite3.connect(sys.argv[1]); db.execute('PRAGMA cache_size=5'); db.execute('BEGIN')\n"
+                "[db.execute('INSERT INTO metadata VALUES(?,?)',(str(i),'x'*2000)) for i in range(2000)]\n"
+                "os._exit(1)\n")
+        subprocess.run([sys.executable, '-c', code, str(database)], check=False)
+        journal = database.with_name(database.name + '-journal')
+        self.assertGreater(journal.stat().st_size, 0)
+        return database, journal
+
+    def test_interrupted_ingest_is_rolled_back_once_and_recorded(self):
+        from or_pipeline import ingest
+        with tempfile.TemporaryDirectory() as temp:
+            database, journal = self.interrupted_database(temp)
+            with self.assertRaises(ingest.IngestError):
+                ingest.database_identity(database)
+            result = S.recover_interrupted_database(temp)
+            self.assertEqual(result['status'], 'rolled_back')
+            self.assertFalse(journal.exists())
+            self.assertIsNotNone(ingest.database_identity(database))
+            db = sqlite3.connect(database)
+            try:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM metadata WHERE value LIKE 'xx%'").fetchone()[0], 0)
+                self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+            finally:
+                db.close()
+            self.assertIsNone(S.recover_interrupted_database(temp))
+            self.assertEqual(len(list((Path(temp) / '同步记录' / '数据库恢复').glob('*.json'))), 1)
+
+    def test_sync_recovers_interrupted_database_automatically(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, journal = self.interrupted_database(temp)
+            result = S.sync('lyll23/or_new', temp, client=FakeCloud([]))
+            self.assertEqual(result['status'], 'complete')
+            self.assertFalse(journal.exists())
+
+    def test_unusable_database_is_reported_and_originals_still_archived(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, out, mp, m = fixture(temp)
+            root = Path(temp) / 'data'
+            database = root / '数据表增量' / 'observations.sqlite'
+            database.parent.mkdir(parents=True)
+            database.write_bytes(b'not a database' * 100)
+            before = database.read_bytes()
+            result = S.sync('lyll23/or_new', root, client=FakeCloud([(out, mp, m)]))
+            self.assertEqual(result['status'], 'partial')
+            self.assertEqual(result['received_runs'], [m['run_id']])
+            self.assertEqual(result['issues'][-1]['stage'], 'ingest')
+            self.assertEqual(json.loads((root / '同步记录' / '最近同步.json').read_text(encoding='utf-8')), result)
+            self.assertEqual(database.read_bytes(), before)
+
+    def test_no_database_needs_no_recovery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertIsNone(S.recover_interrupted_database(temp))
 
     def test_ingest_zero_exit_without_database_is_not_receipt(self):
         _, parts, mp, _ = fixture(self.base)
