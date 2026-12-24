@@ -277,6 +277,19 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(json.loads((root / '同步记录' / '最近同步.json').read_text(encoding='utf-8')), result)
             self.assertEqual(database.read_bytes(), before)
 
+    def test_hung_ingest_is_stopped_recorded_and_retried(self):
+        _, parts, mp, _ = fixture(self.base)
+        root = self.base / 'local'; S.receive_package(mp.read_bytes(), parts, root)
+        def hang(command, **kwargs):
+            return subprocess.run([sys.executable, '-c', 'import time; time.sleep(60)'], **kwargs)
+        started = time.monotonic()
+        with mock.patch.object(S, 'INGEST_TIMEOUT_SECONDS', 1):
+            result = S.ingest_received(root, runner=hang, signature='v1')
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(result[0]['status'], 'import_failed')
+        self.assertIn('timed out', result[0]['error'])
+        self.assertEqual(S.ingest_received(root, runner=mock.Mock(return_value=subprocess.CompletedProcess([], 2)), signature='v1')[0]['returncode'], 2)
+
     def test_no_database_needs_no_recovery(self):
         with tempfile.TemporaryDirectory() as temp:
             self.assertIsNone(S.recover_interrupted_database(temp))

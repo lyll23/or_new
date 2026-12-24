@@ -333,6 +333,11 @@ def recover_interrupted_database(root):
     return result
 
 
+# The scheduled task only launches a detached worker, so its own time limit no
+# longer applies. The slowest of the first 27 imports took 28 minutes.
+INGEST_TIMEOUT_SECONDS = 3 * 3600
+
+
 def ingest_received(root, runner=subprocess.run, signature=None, audit_local=False, skip_run_ids=()):
     root = Path(root).resolve()
     records = root / '同步记录'
@@ -377,9 +382,11 @@ def ingest_received(root, runner=subprocess.run, signature=None, audit_local=Fal
         else:
             try:
                 with out_path.open('wb') as out, err_path.open('wb') as err:
-                    proc = runner([sys.executable, '-X', 'utf8', '-m', 'or_pipeline.ingest', '--batch', rec['batch'], '--database', str(database)], stdout=out, stderr=err, check=False)
+                    proc = runner([sys.executable, '-X', 'utf8', '-m', 'or_pipeline.ingest', '--batch', rec['batch'], '--database', str(database)], stdout=out, stderr=err, check=False,
+                                  timeout=INGEST_TIMEOUT_SECONDS)
                 code, error = proc.returncode, None
-            except OSError as exc:
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                # The next read-write open rolls back whatever a killed ingest left.
                 code, error = None, str(exc)
         if code == 0:
             try:
